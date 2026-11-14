@@ -4,3 +4,4 @@
 /resources/ppocr/runtime/** -diff
 /resources/ppocr/models/** -diff
 /resources/speech/** -text -whitespace
+/resources/models/** -text -whitespace

@@ -46,5 +46,5 @@ const server = createServer((request, response) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`llm dev server: http://${host}:${port}`);
+  console.log(`mllm dev server: http://${host}:${port}`);
 });

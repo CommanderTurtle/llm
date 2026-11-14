@@ -1,4 +1,5 @@
 import { scrapeFirecrawl, searchFirecrawl } from "./firecrawl.js";
+import { scrapeRaw, searchRaw } from "./raw-web.js";
 import { mcpFunctionName, mcpResultText, mcpToolsForOpenAi } from "./mcp.js";
 import { ocrImageAttachment } from "./ocr.js";
 
@@ -79,12 +80,12 @@ export function openAiTools(integrations, mcpConnections = new Map(), options = 
       },
     });
   }
-  if (integrations.firecrawl.enabled) {
+  if (integrations.firecrawl.enabled || integrations.rawWeb?.enabled) {
     tools.push({
       type: "function",
       function: {
         name: SEARCH_TOOL_NAME,
-        description: "Search the web through the user's local Firecrawl /v2 service and return source URLs plus scraped Markdown.",
+        description: integrations.rawWeb?.enabled ? "Search the selected public index directly over browser CORS. Returns source URLs and descriptions; use web_scrape for full text. This index does not cover the entire web." : "Search the web through the user's local Firecrawl /v2 service and return source URLs plus scraped Markdown.",
         parameters: {
           type: "object",
           properties: { query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 10 } },
@@ -96,7 +97,7 @@ export function openAiTools(integrations, mcpConnections = new Map(), options = 
       type: "function",
       function: {
         name: SCRAPE_TOOL_NAME,
-        description: "Scrape one public http(s) URL through the user's local Firecrawl /v2 service and return clean Markdown.",
+        description: integrations.rawWeb?.enabled ? "Read a public http(s) raw file, API or page directly over CORS. Unknown public URLs are allowed. If unreadable, ask the user for the exact file or page content; never invent it." : "Scrape one public http(s) URL through the user's local Firecrawl /v2 service and return clean Markdown.",
         parameters: {
           type: "object",
           properties: { url: { type: "string" } },
@@ -281,16 +282,16 @@ export async function executeTool(call, context) {
     });
   }
   if (name === SEARCH_TOOL_NAME) {
-    if (context.integrations.firecrawl?.enabled !== true) throw new Error("Firecrawl is disabled.");
-    const result = await searchFirecrawl(context.integrations.firecrawl.url, args, {
+    if (!context.integrations.rawWeb?.enabled && !context.integrations.firecrawl?.enabled) throw new Error("Web search is disabled.");
+    const result = context.integrations.rawWeb?.enabled ? await searchRaw(args, { ...context.integrations.rawWeb, defaultLimit: context.integrations.rawWeb.limit, signal: context.signal }) : await searchFirecrawl(context.integrations.firecrawl.url, args, {
       defaultLimit: context.integrations.firecrawl.limit,
       signal: context.signal,
     });
     return context.storeResource ? context.storeResource(result, { kind: "firecrawl-search", name: `Search: ${args.query}`, sourceTool: name }) : result;
   }
   if (name === SCRAPE_TOOL_NAME) {
-    if (context.integrations.firecrawl?.enabled !== true) throw new Error("Firecrawl is disabled.");
-    const result = await scrapeFirecrawl(context.integrations.firecrawl.url, args, { signal: context.signal });
+    if (!context.integrations.rawWeb?.enabled && !context.integrations.firecrawl?.enabled) throw new Error("Web scrape is disabled.");
+    const result = context.integrations.rawWeb?.enabled ? await scrapeRaw(args, { signal: context.signal }) : await scrapeFirecrawl(context.integrations.firecrawl.url, args, { signal: context.signal });
     return context.storeResource ? context.storeResource(result, { kind: "firecrawl-scrape", name: `Scrape: ${args.url}`, sourceTool: name, sourceUrl: args.url }) : result;
   }
   if (LOCAL_TOOL_NAMES.has(name)) {

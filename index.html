@@ -4,17 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="description" content="A persistent static browser harness for private-LAN OpenAI-compatible language models and tools." />
-    <title>llm.shel.sh</title>
+    <meta name="description" content="A static, browser-local model workspace with Needle, Bonsai, documents and tools." />
+    <title>mllm.shel.sh</title>
     <link rel="stylesheet" href="./styles.css" />
     <link rel="stylesheet" href="./resources/markdown/github-dark.min.css" />
   </head>
   <body>
     <header class="topbar">
-      <a class="brand" href="./" aria-label="llm.shel.sh home">llm.shel.sh</a>
+      <a class="brand" href="./" aria-label="mllm.shel.sh home">mllm.shel.sh</a>
       <button id="new-chat" type="button">+ New chat</button>
-      <button id="connect-local" class="primary" type="button">Connect</button>
-      <span id="connection-status" class="status" data-state="idle" role="status" aria-live="polite">Not connected</span>
+      <button id="connect-local" class="primary" type="button">Load model</button>
+      <span id="connection-status" class="status" data-state="idle" role="status" aria-live="polite">Model unloaded</span>
       <span class="topbar-spacer"></span>
       <button id="export-markdown" type="button">Markdown</button>
       <button id="copy-markdown" class="icon-button" type="button" title="Copy conversation Markdown · Ctrl+click to omit Firecrawl sections after section 1 (context reads stay complete)" aria-label="Copy conversation Markdown; Ctrl+click for collapsed Firecrawl sections" hidden>⧉</button>
@@ -49,7 +49,7 @@
         <div id="messages" class="messages" aria-live="polite">
           <div id="empty-state" class="empty-state">
             <h1>Local agent harness</h1>
-            <p>Connect to a private OpenAI-compatible endpoint, attach local files, or enable browser tools. Chats resume after refresh.</p>
+            <p>Load a browser model, attach files, and enable the tools you need. Chats resume after refresh.</p>
           </div>
         </div>
 
@@ -75,14 +75,12 @@
       <aside class="settings" aria-label="Connection, generation, and tool settings">
         <section>
           <h2>Local model</h2>
-          <label for="endpoint">OpenAI-compatible base URL</label>
-          <input id="endpoint" type="url" value="http://localhost:8000/v1" spellcheck="false" autocomplete="off" />
-          <p class="hint">Localhost and private LAN only. The model path is normalized to <code>/v1</code>.</p>
-
           <label for="model">Model</label>
-          <input id="model" type="text" list="model-options" placeholder="Connect to discover models" spellcheck="false" autocomplete="off" />
-          <datalist id="model-options"></datalist>
-          <p id="model-count" class="hint">No models discovered yet.</p>
+          <select id="model" aria-describedby="model-count"></select>
+          <p id="model-count" class="hint">Needle toolcalling · Bonsai chat and editing · ~336 MB download</p>
+          <progress id="model-progress" max="1" aria-label="Model loading progress" hidden></progress>
+          <div class="inline-fields"><button id="unload-model" type="button" disabled>Unload</button><button id="clear-model-cache" type="button">Clear model cache</button></div>
+          <p class="hint">WASM on CPU. Downloads start with Load; cached weights work offline. Working memory exceeds download size. Images use the local OCR tool.</p>
         </section>
 
         <section>
@@ -103,15 +101,15 @@
             <label for="max-tokens">Max tokens</label>
             <input id="max-tokens" type="number" min="1" step="1" value="8192" />
 
-            <label id="context-window-label" for="context-window" hidden>Context window</label>
-            <input id="context-window" type="number" min="1" step="1" value="131072" hidden />
+            <label id="context-window-label" for="context-window">Context window</label>
+            <input id="context-window" type="number" min="256" max="32768" step="1" value="8192" />
 
             <label for="seed">Seed</label>
             <input id="seed" type="number" step="1" placeholder="Random" />
 
             <label for="reasoning-effort">Reasoning effort</label>
             <select id="reasoning-effort">
-              <option value="">Endpoint default</option>
+              <option value="">Model default</option>
               <option value="none">None</option>
               <option value="minimal">Minimal</option>
               <option value="low">Low</option>
@@ -121,6 +119,7 @@
             </select>
           </div>
           <label class="check-row"><input id="enable-thinking" type="checkbox" checked /> Pass <code>enable_thinking</code></label>
+          <p class="hint">Reasoning follows the pinned model template. Needle uses deterministic structured extraction; sampling controls apply to Bonsai.</p>
         </details>
 
         <details id="feature-matrix">
@@ -130,9 +129,9 @@
             <label class="feature-row" data-feature-group="reliability"><input id="feature-stream-recovery" type="checkbox" /><span><strong>Interrupted-response recovery</strong><small>Recognize missing terminal signals or output limits and offer Continue on the latest assistant turn.</small></span></label>
             <label class="feature-row" data-feature-group="reliability"><input id="feature-auto-continue" type="checkbox" /><span><strong>Autocontinue</strong><small>Resume output limits or missing final answers through Continue. Stops on repeated empty/identical output, manual Stop, or three automatic retries.</small></span></label>
             <label class="feature-row" data-feature-group="presentation"><input id="feature-advanced-lint" type="checkbox" /><span><strong>Advanced linting</strong><small>Local syntax parsers for 59 languages. Open a snippet with the model to discuss diagnostics and choose a replacement.</small></span></label>
-            <label class="feature-row" data-feature-group="reliability"><input id="feature-auto-max-tokens" type="checkbox" /><span><strong>Server-decided output allowance</strong><small>Omit <code>max_tokens</code>; disabling restores the 8192 baseline.</small></span></label>
+            <label class="feature-row" data-feature-group="reliability"><input id="feature-auto-max-tokens" type="checkbox" /><span><strong>Model-default output allowance</strong><small>Use 1024 tokens within the remaining context; disabling restores the 8192 allowance.</small></span></label>
             <label class="feature-row" data-feature-group="presentation"><input id="feature-rich-markdown" type="checkbox" /><span><strong>Rich Markdown</strong><small>Syntax highlighting, Mermaid, math, task lists, and inline diagnostics.</small></span></label>
-            <label class="feature-row" data-feature-group="reliability"><input id="feature-parallel-sessions" type="checkbox" /><span><strong>Parallel chats</strong><small>Switch or create chats while other sessions continue generating, with no per-token session-list repaint.</small></span></label>
+            <label class="feature-row" data-feature-group="reliability"><input id="feature-parallel-sessions" type="checkbox" /><span><strong>Parallel chats</strong><small>Switch or create chats while requests queue through one browser model. Each keeps its own transcript.</small></span></label>
             <label class="feature-row" data-feature-group="presentation"><input id="feature-markdown-actions" type="checkbox" /><span><strong>Complete Markdown export</strong><small>Copy, download, or open a rich transcript containing every original turn, reasoning block, tool call, and compaction record.</small></span></label>
             <label class="feature-row" data-feature-group="reliability"><input id="feature-vision-retry" type="checkbox" /><span><strong>Vision resize recovery</strong><small>Retry dimension ValueErrors in-browser, reducing the longest side by 128px each time.</small></span></label>
             <label class="feature-row" data-feature-group="reliability"><input id="feature-stable-scroll" type="checkbox" /><span><strong>Stable streaming scroll</strong><small>Follow only near the bottom; preserve the reasoning node, disclosure, and nested scroll position.</small></span></label>
@@ -207,6 +206,16 @@
           </div>
 
           <div class="tool-group">
+            <label class="check-row"><input id="raw-web-enabled" type="checkbox" /> airgapped scraping</label>
+            <p class="hint">Direct public CORS requests only. No proxy; requires network access to the source. Select this or Firecrawl.</p>
+            <label for="raw-web-index">Search index</label>
+            <select id="raw-web-index"></select>
+            <label for="raw-web-limit">Result count</label>
+            <input id="raw-web-limit" type="number" min="1" max="10" value="5" />
+            <details><summary>Readable sources</summary><p class="hint">Advisory catalog. Other public links are attempted too; access depends on the source's CORS policy.</p><ul id="raw-sources" class="raw-sources"></ul></details>
+          </div>
+
+          <div class="tool-group">
             <h3>MCP Streamable HTTP</h3>
             <label for="mcp-name">Name</label>
             <input id="mcp-name" type="text" placeholder="Firebending bridge" />
@@ -218,13 +227,14 @@
         </details>
 
         <details id="connection-help">
-          <summary>Connection help</summary>
-          <p>Connect directly fetches <code>/v1/models</code> with the destination labeled <code>loopback</code> or <code>local</code>. On a public HTTPS page, that is the browser's permission trigger. A page already served from localhost normally does not need a prompt.</p>
-          <p><code>ERR_BLOCKED_BY_CLIENT</code> means the request stopped inside the browser. Allow Local network access in this site's permissions and check content-blocking extensions. Modern Chromium can relax HTTPS-to-HTTP local mixed-content blocking after permission is granted; browsers without that support require an HTTPS endpoint or the locally served page.</p>
-          <p id="connection-detail">No request has been made.</p>
+          <summary>Model help</summary>
+          <p>Needle selects structured tools; Bonsai writes chat replies and edits. The paired mode uses both. Sampling settings apply to Bonsai; the pinned templates own reasoning behavior.</p>
+          <p>Load fetches pinned weights from Hugging Face unless already cached or hosted under <code>models/</code>. Unload releases model memory. Stop during synchronous WASM work releases the worker; load again to resume. Reduce context size on memory-constrained devices.</p>
+          <p>Firecrawl and MCP remain optional, explicitly connected local services. All model inference runs inside this page's worker.</p>
+          <p id="connection-detail">Model unloaded.</p>
         </details>
 
-        <p class="storage-note"><strong>Local-first:</strong> chats and attachments are stored in this browser's IndexedDB. Importing state never contacts a service. <a href="https://github.com/CommanderTurtle/llm" target="_blank" rel="noopener noreferrer">Source</a></p>
+        <p class="storage-note"><strong>Local-first:</strong> chats and attachments stay in this browser's IndexedDB. Importing state never contacts a service. Based on <a href="https://github.com/CommanderTurtle/llm" target="_blank" rel="noopener noreferrer">llm</a>.</p>
       </aside>
     </div>
 

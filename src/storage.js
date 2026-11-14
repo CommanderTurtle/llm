@@ -1,4 +1,4 @@
-const DATABASE_NAME = "llm-shel-harness";
+const DATABASE_NAME = "mllm-shel-harness";
 const STORE_NAME = "state";
 const WORKSPACE_KEY = "workspace";
 

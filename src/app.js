@@ -27,18 +27,13 @@ import {
 } from "./documents.js";
 import { testFirecrawl } from "./firecrawl.js";
 import { downscaleImageOverrides, isImageSizeError } from "./image-retry.js";
-import {
-  endpointResource,
-  localNetworkPermissionNameForEndpoint,
-  localNetworkPermissionState,
-  normalizeLocalEndpoint,
-  targetAddressSpaceForEndpoint,
-} from "./local-endpoint.js";
+import { engine, ownsEngine, clearModelCache, streamChatCompletion } from "./local-model.js";
+import { LOCAL_ENDPOINT, LOCAL_MODELS, DEFAULT_LOCAL_MODEL, localModel } from "./local-model-catalog.js";
+import { RAW_SOURCES, RAW_SEARCH_INDEXES, rawWebInstructions } from "./raw-web.js";
 import { copyText, renderMarkdown } from "./markdown.js";
 import { markdownFence, parseCombinedMarkdown } from "./combined-markdown.js";
 import { createCombinedBrowser } from "./combined-view.js";
 import { McpHttpClient } from "./mcp.js";
-import { discoverModelCatalog, OpenAIEndpointError, streamChatCompletion } from "./openai.js";
 import { terminateOcrWorker } from "./ocr.js";
 import { ocrMode, ocrSettings } from "./ocr-settings.js";
 import { markdownShareUrl } from "./share.js";
@@ -86,9 +81,13 @@ const elements = {
   newChat: document.querySelector("#new-chat"),
   connect: document.querySelector("#connect-local"),
   status: document.querySelector("#connection-status"),
-  endpoint: document.querySelector("#endpoint"),
+  unload: document.querySelector("#unload-model"),
+  clearModels: document.querySelector("#clear-model-cache"),
+  modelProgress: document.querySelector("#model-progress"),
+  rawWebEnabled: document.querySelector("#raw-web-enabled"),
+  rawWebIndex: document.querySelector("#raw-web-index"),
+  rawWebLimit: document.querySelector("#raw-web-limit"),
   model: document.querySelector("#model"),
-  modelOptions: document.querySelector("#model-options"),
   modelCount: document.querySelector("#model-count"),
   systemPrompt: document.querySelector("#system-prompt"),
   temperature: document.querySelector("#temperature"),
@@ -369,7 +368,7 @@ function updateGenerationControls() {
   elements.send.disabled = Boolean(active) || speech.active();
   elements.stop.disabled = !active;
   elements.prompt.disabled = Boolean(active);
-  elements.stop.title = active ? "Stop this chat's generation" : "This chat is idle";
+  elements.stop.title = active ? "Stop this request. Active inference releases the shared worker and cancels queued chats." : "This chat is idle";
   speech.refresh();
 }
 
@@ -399,7 +398,7 @@ function parametersFromForm() {
     temperature: elements.temperature.value,
     topP: elements.topP.value,
     maxTokens: featureEnabled("autoMaxTokens") ? null : (elements.maxTokens.value || 8192),
-    contextWindow: elements.contextWindow.value,
+    contextWindow: Math.max(256, Math.min(32768, Math.trunc(Number(elements.contextWindow.value) || 8192))),
     seed: elements.seed.value,
     reasoningEffort: elements.reasoningEffort.value,
     enableThinking: elements.enableThinking.checked,
@@ -419,7 +418,7 @@ function writeParameters(parameters) {
 
 function syncSessionFromForm(options = {}) {
   const current = session();
-  current.endpoint = elements.endpoint.value.trim();
+  current.endpoint = LOCAL_ENDPOINT;
   current.model = elements.model.value.trim();
   current.systemPrompt = elements.systemPrompt.value;
   current.parameters = parametersFromForm();
@@ -446,6 +445,7 @@ function syncIntegrationsFromForm() {
   integrations.firecrawl.enabled = elements.firecrawlEnabled.checked;
   integrations.firecrawl.url = elements.firecrawlUrl.value.trim() || "http://localhost:3002";
   integrations.firecrawl.limit = Math.max(1, Math.min(10, Math.trunc(Number(elements.firecrawlLimit.value) || 5)));
+  integrations.rawWeb = { enabled: elements.rawWebEnabled.checked, index: elements.rawWebIndex.value, limit: Math.max(1, Math.min(10, Math.trunc(Number(elements.rawWebLimit.value) || 5))) };
 }
 
 function writeIntegrations() {
@@ -466,6 +466,9 @@ function writeIntegrations() {
   elements.firecrawlUrl.value = integrations.firecrawl.url;
   elements.firecrawlLimit.value = String(integrations.firecrawl.limit);
   elements.firecrawlStatus.textContent = integrations.firecrawl.enabled ? "Enabled; test when the service is running." : "Disabled.";
+  elements.rawWebEnabled.checked = integrations.rawWeb.enabled;
+  elements.rawWebIndex.value = integrations.rawWeb.index;
+  elements.rawWebLimit.value = integrations.rawWeb.limit;
   applyFeatureVisibility();
 }
 
@@ -478,8 +481,8 @@ function applyFeatureVisibility() {
   elements.openWorkspace.hidden = !hasWorkspace;
   elements.openNavigator.hidden = !featureEnabled("transcriptNavigator");
   elements.contextMeter.hidden = !hasContext;
-  elements.contextWindowLabel.hidden = !hasContext;
-  elements.contextWindow.hidden = !hasContext;
+  elements.contextWindowLabel.hidden = false;
+  elements.contextWindow.hidden = false;
   elements.compactionControls.hidden = !featureEnabled("compaction");
   elements.compactSelectedContext.hidden = !featureEnabled("compaction");
   elements.activeCompaction.hidden = !featureEnabled("compaction");
@@ -494,95 +497,65 @@ function applyFeatureVisibility() {
 function loadSessionIntoForm() {
   void speech.stopRecording();
   const current = session();
-  elements.endpoint.value = current.endpoint;
+  current.endpoint = LOCAL_ENDPOINT;
+  current.model = localModel(current.model) ? current.model : DEFAULT_LOCAL_MODEL;
+  populateModels();
   elements.model.value = current.model;
   elements.systemPrompt.value = current.systemPrompt;
   elements.prompt.value = current.draft;
   writeParameters(current.parameters);
-  state.models = [];
-  state.modelCatalog = [];
-  state.connected = false;
+  state.models = LOCAL_MODELS.map((item) => item.id);
+  state.modelCatalog = LOCAL_MODELS;
+  state.connected = engine.ready(current.model);
   state.selectedDocumentId = current.documents[0]?.id ?? "";
   applyFeatureVisibility();
-  populateModels([]);
-  if (requestFor(current.id)) setConnection("connecting", "Generating…", "This chat continues generating independently in the browser.");
-  else setConnection("idle", "Not connected", "Switching or importing a session never makes a network request.");
+  updateLocalStatus(engine.status);
 }
 
-function populateModels(models) {
-  elements.modelOptions.replaceChildren();
-  for (const id of models) {
+function populateModels() {
+  elements.model.replaceChildren();
+  for (const { id, label } of LOCAL_MODELS) {
     const option = document.createElement("option");
-    option.value = id;
-    elements.modelOptions.append(option);
+    option.value = id; option.textContent = label;
+    elements.model.append(option);
   }
-  elements.modelCount.textContent = models.length
-    ? `${models.length} model${models.length === 1 ? "" : "s"} discovered.`
-    : "No models discovered yet; enter a model id manually.";
-  if (models.length && !models.includes(elements.model.value.trim())) elements.model.value = models[0];
 }
 
-async function connectionMessage(error, endpointValue = elements.endpoint.value) {
-  const message = error instanceof Error ? error.message : String(error);
-  const notes = [];
-  try {
-    const endpoint = normalizeLocalEndpoint(endpointValue);
-    const parsed = new URL(endpoint);
-    const permissionName = localNetworkPermissionNameForEndpoint(endpoint);
-    const permission = await localNetworkPermissionState(endpoint);
-    if (permission === "denied") {
-      notes.push(`The browser reports ${permissionName} is denied for this site; change Local network access to Allow in site permissions, then reload.`);
-    } else if (permission === "prompt" && error instanceof OpenAIEndpointError && error.code === "NETWORK_ERROR") {
-      notes.push(`The browser still reports ${permissionName} as prompt. Connect already made the permission-triggering fetch; if no prompt appeared, an extension, browser policy, or unreachable endpoint stopped it first.`);
-    } else if (error instanceof OpenAIEndpointError && error.code === "NETWORK_ERROR") {
-      notes.push("If DevTools reports ERR_BLOCKED_BY_CLIENT, check this site's Local network access permission and any content-blocking extension.");
-    }
-    if (location.protocol === "https:" && parsed.protocol === "http:" && parsed.hostname !== "localhost") {
-      notes.push("This is an HTTPS page calling a plain-HTTP LAN address. Supporting browsers relax mixed-content blocking after local-network permission is granted; otherwise use an HTTPS local endpoint or the locally served page.");
-    }
-  } catch {
-    // Preserve the original validation error.
-  }
-  return [message, ...notes].join(" ");
+async function connectionMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+let loadController = null;
+function updateLocalStatus(status) {
+  const selected = localModel(elements.model.value);
+  if (!selected) return;
+  state.connected = engine.ready(selected.id);
+  elements.modelCount.textContent = selected.description;
+  elements.connect.disabled = status.busy && !loadController;
+  elements.connect.textContent = loadController ? "Cancel load" : state.connected ? "Loaded" : "Load model";
+  elements.unload.disabled = !engine.worker;
+  elements.model.disabled = status.busy;
+  elements.clearModels.disabled = status.busy;
+  elements.modelProgress.hidden = !loadController;
+  if (Number.isFinite(status.progress)) elements.modelProgress.value = status.progress;
+  else elements.modelProgress.removeAttribute("value");
+  setConnection(status.busy ? "connecting" : state.connected ? "connected" : "idle", status.busy ? status.text : state.connected ? "Ready · WASM" : "Model unloaded", status.text);
+  const needleOnly = selected.id === "needle3";
+  elements.temperature.disabled = needleOnly; elements.topP.disabled = needleOnly; elements.seed.disabled = needleOnly;
+  elements.enableThinking.disabled = true; elements.reasoningEffort.disabled = true;
 }
 
 async function connect() {
-  elements.connect.disabled = true;
+  if (loadController) { loadController.abort(); return; }
+  if (engine.status.busy) { toast("Stop active requests before loading a model."); return; }
+  loadController = new AbortController();
   try {
-    const endpoint = normalizeLocalEndpoint(elements.endpoint.value);
-    const modelsUrl = endpointResource(endpoint, "models");
-    const addressSpace = targetAddressSpaceForEndpoint(endpoint);
-    const permissionName = localNetworkPermissionNameForEndpoint(endpoint);
-    elements.endpoint.value = endpoint;
-    session().endpoint = endpoint;
-    const promptNote = location.hostname === "localhost" || location.hostname === "127.0.0.1" || location.hostname === "[::1]"
-      ? " A loopback-hosted dev page normally does not need to show a local-network permission prompt."
-      : ` This click directly starts the browser's ${permissionName} request; approve it if prompted.`;
-    setConnection("connecting", "Requesting local access…", `GET ${modelsUrl} with targetAddressSpace=${addressSpace}.${promptNote}`);
-    const catalog = await discoverModelCatalog(endpoint);
-    const models = catalog.map((item) => item.id);
-    state.models = models;
-    state.modelCatalog = catalog;
-    state.connected = true;
-    populateModels(models);
-    session().model = elements.model.value.trim();
-    const discoveredWindow = catalog.find((item) => item.id === session().model)?.contextWindow;
-    if (discoveredWindow && (featureEnabled("contextMeter") || featureEnabled("compaction"))) {
-      session().parameters.contextWindow = discoveredWindow;
-      elements.contextWindow.value = String(discoveredWindow);
-    }
-    touchSession(session());
-    queueSave();
-    const permission = await localNetworkPermissionState(endpoint);
-    const permissionDetail = permission === "unsupported" ? "" : ` Browser permission: ${permissionName}=${permission}.`;
-    setConnection("connected", models.length ? `Connected · ${models.length} models` : "Connected", `Connected to ${endpoint}.${permissionDetail}`);
+    syncSessionFromForm(); queueSave();
+    await engine.load(session().model, { signal: loadController.signal });
   } catch (error) {
-    state.connected = false;
-    populateModels([]);
-    setConnection("error", "Connection failed", await connectionMessage(error));
-    elements.help.open = true;
+    if (error.name !== "AbortError") { toast(error.message, 7000); elements.help.open = true; }
   } finally {
-    elements.connect.disabled = false;
+    loadController = null; updateLocalStatus(engine.status);
   }
 }
 
@@ -661,6 +634,7 @@ function deleteSession() {
   const current = session();
   if (state.requests.has(current.id)) { toast("Stop this chat's generation before deleting it."); return; }
   if (!window.confirm(`Delete “${current.title}” and its locally stored attachments?`)) return;
+  engine.forgetSession(current.id);
   const index = state.workspace.sessions.findIndex((item) => item.id === current.id);
   state.workspace.sessions.splice(index, 1);
   state.contextVersions.delete(current.id);
@@ -1195,7 +1169,8 @@ function projectionOptions(current, imageOverrides = new Map(), reasoningMessage
 }
 
 function projectedMessages(current, imageOverrides = new Map(), reasoningMessageIds = new Set()) {
-  return apiMessages(current.messages, current.systemPrompt, current.attachments, projectionOptions(current, imageOverrides, reasoningMessageIds));
+  const system = [current.systemPrompt, state.workspace.integrations.rawWeb.enabled ? rawWebInstructions(state.workspace.integrations.rawWeb.index) : ""].filter(Boolean).join("\n\n");
+  return apiMessages(current.messages, system, current.attachments, projectionOptions(current, imageOverrides, reasoningMessageIds));
 }
 
 function streamingContextParts(message) {
@@ -1515,6 +1490,7 @@ function requestBody(model, messages, parameters, tools) {
     temperature: parameters.temperature,
     top_p: parameters.topP,
     chat_template_kwargs: { enable_thinking: parameters.enableThinking },
+    context_window: parameters.contextWindow,
   };
   if (parameters.maxTokens != null) body.max_tokens = parameters.maxTokens;
   if (parameters.seed != null) body.seed = parameters.seed;
@@ -1798,7 +1774,7 @@ async function runAssistantLoop(current, endpoint, model, controller, options = 
           if (outbound.at(-1)?.role === "user" && outbound.at(-1)?.content?.startsWith("Continue exactly")) retryOutbound.push(outbound.at(-1));
           result = await streamChatCompletion(
             endpoint,
-            requestBody(model, retryOutbound, current.parameters, tools),
+            { ...requestBody(model, retryOutbound, current.parameters, tools), session_id: current.id },
             {
               signal: controller.signal,
               onDelta(delta) {
@@ -1905,7 +1881,7 @@ async function runAssistantLoop(current, endpoint, model, controller, options = 
         if (current.id === session().id) {
           state.connected = false;
           setConnection("error", currentAssistant.state === "interrupted" ? "Stream interrupted" : "Request failed", currentAssistant.error);
-          if (error instanceof OpenAIEndpointError && error.code === "NETWORK_ERROR") elements.help.open = true;
+          elements.help.open = true;
         }
       }
       break;
@@ -2019,17 +1995,11 @@ async function send(event) {
   const current = session();
   const prompt = current.draft.trim();
   if (!prompt && !current.pendingAttachmentIds.length) return;
-  let endpoint;
-  try { endpoint = normalizeLocalEndpoint(current.endpoint); }
-  catch (error) {
-    setConnection("error", "Invalid endpoint", await connectionMessage(error));
-    elements.help.open = true;
-    return;
-  }
+  const endpoint = LOCAL_ENDPOINT;
   const model = current.model.trim();
-  if (!model) {
-    toast("Connect to discover a model, or enter its id manually.");
-    elements.model.focus();
+  if (!engine.ready(model)) {
+    toast("Load the selected browser model first.");
+    elements.connect.focus();
     return;
   }
 
@@ -2056,11 +2026,8 @@ async function continueMessage(id) {
   const target = current.messages.find((item) => item.id === id && item.role === "assistant" && item.state !== "streaming");
   if (!target) return;
   if (latestContinuableAssistant(current)?.id !== target.id) { toast("Continue is available only for the latest assistant turn without a newer user turn.", 4_000); return; }
-  let endpoint;
-  try { endpoint = normalizeLocalEndpoint(current.endpoint); }
-  catch (error) { toast(await connectionMessage(error), 5_000); return; }
-  if (!current.model.trim()) { toast("Enter a model id first."); return; }
-  await launchGeneration(current, endpoint, current.model.trim(), { continuationTarget: target });
+  if (!engine.ready(current.model)) { toast("Load the selected browser model first."); return; }
+  await launchGeneration(current, LOCAL_ENDPOINT, current.model, { continuationTarget: target });
 }
 
 function openSnippetChat(code, language, diagnostics, title, onReplace) {
@@ -2726,12 +2693,13 @@ async function compactNormal() {
   const selected = new Set([...expandToolSelection(current, compactionSelection(current))]
     .filter((id) => !alreadyCompacted.has(id)));
   if (!selected.size) { toast("Select one or more completed entries to summarize."); return; }
-  if (!current.model.trim()) { toast("Enter a model id first."); return; }
+  if (!engine.ready(current.model)) { toast("Load the selected browser model first."); return; }
+  if (current.model === "needle3") { toast("Normal summaries use Bonsai. Soft compaction remains available with Needle."); return; }
   current.compactionPrompt = elements.compactionPrompt.value.trim() || DEFAULT_COMPACTION_PROMPT;
   elements.compactNormal.disabled = true;
   elements.compactNormal.textContent = "Summarizing…";
   try {
-    const endpoint = normalizeLocalEndpoint(current.endpoint);
+    const endpoint = LOCAL_ENDPOINT;
     const result = await streamChatCompletion(endpoint, requestBody(current.model.trim(), [
       { role: "system", content: current.compactionPrompt },
       { role: "user", content: `Selected entries (exact browser-local snapshot):\n\n${JSON.stringify(compactionSource(current, selected), null, 2)}` },
@@ -3134,7 +3102,9 @@ function handleSessionFormInput(event) {
   queueSave();
 }
 
-function handleIntegrationInput() {
+function handleIntegrationInput(event) {
+  if (event?.target === elements.rawWebEnabled && elements.rawWebEnabled.checked) elements.firecrawlEnabled.checked = false;
+  if (event?.target === elements.firecrawlEnabled && elements.firecrawlEnabled.checked) elements.rawWebEnabled.checked = false;
   syncIntegrationsFromForm();
   updateToolCount();
   queueSave();
@@ -3324,12 +3294,12 @@ elements.prompt.addEventListener("keydown", (event) => {
 });
 
 for (const input of [
-  elements.endpoint, elements.model, elements.systemPrompt, elements.temperature, elements.topP,
+  elements.model, elements.systemPrompt, elements.temperature, elements.topP,
   elements.maxTokens, elements.contextWindow, elements.seed, elements.reasoningEffort, elements.enableThinking, elements.prompt,
 ]) input.addEventListener("input", handleSessionFormInput);
 for (const input of [
   elements.approval, elements.maxToolRounds, elements.ocrV1, elements.ocrV2, elements.ocrOff, elements.firecrawlEnabled, elements.forceRead,
-  elements.firecrawlUrl, elements.firecrawlLimit,
+  elements.firecrawlUrl, elements.firecrawlLimit, elements.rawWebEnabled, elements.rawWebIndex, elements.rawWebLimit,
 ]) input.addEventListener("input", handleIntegrationInput);
 for (const input of Object.values(featureControls)) input.addEventListener("input", handleFeatureInput);
 installCheckboxPainter(
@@ -3342,6 +3312,10 @@ installCheckboxPainter(elements.compactionMessages, ".compaction-entry", "select
 
 window.addEventListener("pagehide", () => {
   state.closing = true;
+  unsubscribeEngine?.(); unsubscribeEngine = null;
+  loadController?.abort();
+  if (ownsEngine) engine.unload();
+  else for (const current of state.workspace.sessions) engine.forgetSession(current.id);
   for (const pending of state.mcpPending) { pending.controller.abort(); void pending.client?.close({ keepalive: true }); }
   for (const connection of state.mcpConnections.values()) void connection.client.close({ keepalive: true });
   state.mcpConnections.clear();
@@ -3355,11 +3329,11 @@ window.addEventListener("pagehide", () => {
   }
   void persist.flush();
 });
-window.addEventListener("pageshow", () => { state.closing = false; });
+window.addEventListener("pageshow", () => { state.closing = false; unsubscribeEngine ||= engine.subscribe(updateLocalStatus); });
 
 async function bootstrap() {
   if (ephemeral) {
-    const home = document.querySelector('a[aria-label="llm.shel.sh home"]');
+    const home = document.querySelector('a[aria-label="mllm.shel.sh home"]');
     home?.removeAttribute("href");
     const intro = elements.empty.querySelector("p");
     if (intro) intro.textContent = "Edit the prepared draft, then send when ready. This chat is discarded when its window closes.";
@@ -3385,6 +3359,21 @@ async function bootstrap() {
   if (state.storageReady) queueSave();
 }
 
+elements.model.addEventListener("change", () => updateLocalStatus(engine.status));
+elements.unload.addEventListener("click", () => { loadController?.abort(); engine.unload(); });
+elements.clearModels.addEventListener("click", async () => {
+  if (!confirm("Remove cached chat-model downloads? Saved chats and speech/OCR models stay intact.")) return;
+  try { await clearModelCache(); toast("Chat-model download cache cleared"); } catch (error) { toast(error.message); }
+});
+for (const [value, label] of Object.entries(RAW_SEARCH_INDEXES)) {
+  const option = document.createElement("option"); option.value = value; option.textContent = label; elements.rawWebIndex.append(option);
+}
+for (const [name, url, note] of RAW_SOURCES) {
+  const item = document.createElement("li"), link = document.createElement("a");
+  link.textContent = name; link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer";
+  item.append(link, ` — ${note}`); document.querySelector("#raw-sources").append(item);
+}
+let unsubscribeEngine = engine.subscribe(updateLocalStatus);
 bootstrap();
 
 export { conversationDocument };

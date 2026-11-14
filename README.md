@@ -1,28 +1,44 @@
-# llm
+# mllm
 
-`llm` is a static browser agent harness for OpenAI-compatible models running on localhost or a private LAN. It has resumable chats, multimodal attachments, local document conversion and OCR, Firecrawl search/scrape, and browser-reachable MCP tools—without an application server, account, API-key field, telemetry, or cloud database.
+`mllm` is the browser-local model edition of [llm](https://github.com/CommanderTurtle/llm), preserving its history and interface. Needle 3 handles structured tool calls; Bonsai/PrismML handles chat and code with ONNX Runtime WASM. Resumable chats, attachments, document conversion, OCR, speech, approvals, revisions and ephemeral editors remain in the page.
 
-The page is intended for `https://llm.shel.sh/` with base `/`, but it also runs from the included development server. Persistent state lives only in that browser profile's IndexedDB. Network traffic goes only to endpoints the user explicitly configures and invokes.
+The page is intended for `https://mllm.shel.sh/` with base `/`. Workspace data stays in this browser profile's IndexedDB. Model downloads happen on Load; search, Firecrawl and MCP make requests only when invoked. Inference requires no model server or account.
 
 ## Start
 
-Run an unauthenticated OpenAI-compatible service such as vLLM, then serve this directory:
+Serve this directory:
 
 ```bash
 bun run dev
 ```
 
-Open `http://127.0.0.1:4173/`, leave the default `http://localhost:8000/v1` or enter another private-LAN address, and click **Connect**. The harness shows the exact `GET /v1/models` target while connecting and stops that discovery attempt after 12 seconds rather than hanging indefinitely; a model id can also be typed manually. **Send** calls `POST /v1/chat/completions` with streaming enabled. `Ctrl+Enter` / `Cmd+Enter` sends and **Stop** aborts the active request.
+Open `http://127.0.0.1:4173/`, select **Needle 3 + Bonsai 1.7B**, then **Load model**. `Ctrl+Enter` / `Cmd+Enter` sends. **Cancel load**, **Unload**, and **Stop** release the shared model worker; stopping active inference also cancels queued chats. Stopping a queued chat removes only that request. Reload the model to resume; completed downloads remain cached.
 
 There is no install or build step. Publish the repository contents directly when deploying it as a static site.
 
+## Browser models
+
+| Selection | Purpose | Model download |
+| --- | --- | --- |
+| Needle 3 + Bonsai 1.7B | Needle selects tools; Bonsai supplies ordinary answers and editing | 336 MB |
+| Needle 3 | Structured tool calls and visible results | 35 MB |
+| Bonsai 1.7B | Chat, code and tool calls | 300 MB |
+
+Needle's published API produces structured calls, rather than ordinary chat or generated code. The paired selection uses Bonsai when Needle selects no call. Each call must match an enabled tool and its JSON schema before reaching llm's existing approval flow. Low-confidence or ungrounded Needle calls stop with a visible explanation.
+
+Both engines use CPU WASM, with no automatic WebGPU or remote-model fallback. Bonsai uses the publisher's `q1` ONNX export, unchanged. Its export name does not imply every operator is one-bit. Weights stay loaded until Unload, Stop, page close or a native evaluation failure; per-generation Bonsai KV is released after completion. Parallel chats share a serial worker queue, keeping one set of weights. Ephemeral editors share that same worker.
+
+Downloads are revision-pinned, size-bounded and SHA-256 checked before caching. Working RAM exceeds download size and grows with context; the context budget defaults to 8192 tokens and can be lowered. Oversized prompts produce an explicit error rather than silent truncation. Sampling controls apply to Bonsai; unsupported reasoning switches are disabled. Images remain available to local OCR and the user, while these text models receive attachment identifiers and extracted text, never claimed pixel understanding.
+
+`src/local-model-catalog.js` records exact files, hashes and URLs. For a self-hosted offline model mirror, place `needle3.cact` in `models/needle3/`, and the listed Bonsai files in `models/bonsai1.7b/`, preserving its `onnx/` subdirectory. These optional weights are gitignored. Cache hits work without a model host; a new page still needs its own static JS/WASM files served locally or available in the browser cache. **Clear model cache** removes only these chat-model downloads, preserving chats, OCR and speech data.
+
 ## Minified Build with [Vite](https://github.com/CommanderTurtle/vitality)
 
-For a minified output folder [(like for a github pages directory)](https://github.com/CommanderTurtle/orc/tree/main/llm), you can utilize Vitality :
+For a minified output folder, you can utilize Vitality:
 
 ```powershell
 # Change base for your folder deployment:
-vitality give -d "/path/to/llm/" -b "/" --inline y --no-public y
+vitality give -d "/path/to/mllm/" -b "/" --inline y --no-public y
 cd mywrap
 bun install && bun run build
 ```
@@ -33,8 +49,8 @@ bun install && bun run build
 - Automatic IndexedDB persistence for chats, drafts, settings, attachments, tool turns, and integrations.
 - Complete workspace JSON import/export and legacy single-conversation import.
 - Active-chat Markdown export and browser print/save-to-PDF.
-- Streaming and non-streaming OpenAI completions, including separate reasoning, final text, usage, finish reason, and tool calls.
-- Generation controls for temperature, top-p, max tokens, seed, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`.
+- Browser-local completions with separate reasoning, final text, usage, finish reason and tool calls.
+- Generation controls for temperature, top-p, max tokens, context budget and seed.
 - Per-turn copy, edit, and delete. The visible edited transcript is the transcript used on later model requests.
 - Safe Markdown presentation with tables, lists, links, blockquotes, fenced code, and per-code-block copy.
 - Bounded model/tool continuation with approval before every call by default.
@@ -49,12 +65,12 @@ Every enhancement below starts disabled and is saved in browser state. **Clear a
 | --- | --- |
 | Interrupted-response recovery | Distinguishes a real terminal signal from clean premature EOF, empty output, or `finish_reason: length`; preserves partial output and offers **Continue**. It adds no timeout. |
 | Autocontinue | Uses that same Continue path automatically on output-limit, missing-terminal, or missing-final responses. At most three automatic continuations per run; repeated empty/identical output, Stop, refusals, and network errors do not retry indefinitely. |
-| Server-decided output allowance | Omits `max_tokens` so the endpoint chooses its allowance. Turning it off restores 8192. |
+| Model-default output allowance | Uses 1024 new tokens, bounded by remaining context. Turning it off restores the manual allowance. |
 | Rich Markdown | Lazily enables syntax highlighting, Mermaid, Temml math (`$`, `$$`, and math fences), task lists, code copy, and lightweight code diagnostics. |
 | Advanced linting | Adds local Tree-sitter syntax checks for 59 grammars, including F#, C++, PowerShell and SQL, in a bounded worker. Only needed grammar files load. Diagnostics distinguish syntax from missing snippet context; unsupported languages remain readable. |
-| Parallel chats | Lets independent sessions continue generating while the user switches or starts another chat. Each session owns its own request and Stop action. Its status marker is static, and streaming mutates only stable text nodes inside the active assistant card—there is no per-token session-list repaint, Markdown pass, or card replacement. |
+| Parallel chats | Lets independent sessions queue while the user switches or starts another chat. One model worker serializes inference; each chat retains its own transcript. Streaming mutates stable text nodes in the active assistant card. |
 | Complete Markdown export | Makes download, Copy, and the lazy local a.shel.sh link use one complete Markdown document: every native turn, reasoning block, tool request/result, attachment reference, and compaction record is retained regardless of API projection. Ctrl+click Copy for a lighter transcript: each long Firecrawl result keeps section 1 and an index, omitting later raw sections from the copy only. Context-read results stay complete even when collapsed in chat; ordinary Copy, download, sharing, and saved history are unchanged. |
-| Vision resize recovery | On an image-dimension `ValueError`, retries the request with browser-only projections reduced by exactly 128 pixels on the longest side until accepted. Stored originals never change. |
+| Vision resize recovery | Preserved with imported llm settings; browser text models use OCR rather than pixel inference. Stored originals never change. |
 | Stable streaming scroll | Follows output only while near the bottom. The growing reasoning node is retained in place, so its disclosure state, selection, and independent scroll position are not destroyed by a new delta. |
 | Context meter | Shows a per-session token estimate against the model-advertised or manually entered context window. |
 | Composable context controls | Enables separate Soft actions for Firecrawl indexing and completed context-read collapse, plus user-selected Normal summarization. Each Soft action has a per-chat **Auto** checkbox: on the first context-limit error, enabled actions run and the existing Continue path retries once. Each new group composes with earlier active groups instead of reopening them; exact originals stay stored and can be restored independently or together. Indexed sections carry at most two comma-delimited `code`, `table`, or `html_gibberish` tags. |
@@ -82,10 +98,10 @@ Use **+ Files** to attach one or more files to the next user turn.
 
 | Input | Browser-side handling | Model projection |
 | --- | --- | --- |
-| PNG, JPEG, WebP, GIF, AVIF and other browser image types | Exact bytes retained as a data URL | OpenAI `image_url` plus a filename/id descriptor |
+| PNG, JPEG, WebP, GIF, AVIF and other browser image types | Exact bytes retained as a data URL | Filename/id for the local OCR tool; no pixel inference |
 | Text, Markdown, HTML, JSON, and common source/config formats | Read as text | Delimited text attachment |
-| PDF, DOC/DOCX, ODT, RTF, EPUB, PPT/PPTX, ODP, XLSX, and ODS | Local AnyDoc WASM converts to Markdown | Delimited Markdown attachment |
-| ZIP | Local JSZip reads the archive and creates deterministic `combined.md` | Delimited Markdown attachment |
+| PDF, DOC/DOCX, ODT, RTF, EPUB, PPT/PPTX, ODP, XLSX, and ODS | Bundled AnyDoc WASM converts to Markdown | Delimited Markdown attachment |
+| ZIP | Bundled JSZip reads the archive and creates deterministic `combined.md` | Delimited Markdown attachment |
 
 ZIP combination sorts normalized paths, preserves a heading for every entry, chooses a fenced-code language from the path, and records binary/oversized entries as omitted instead of inserting their bytes. Paths cannot escape the synthetic archive tree. Limits are 128 MiB per selected file, 20,000 archive entries, 8 MiB per text entry, 512 MiB expanded archive data, and 64 MiB combined text.
 
@@ -132,18 +148,24 @@ Add a browser-reachable local MCP URL, give it a display name, then click **Add 
 
 The client first tries current stateless discovery (`2026-07-28`), including servers that omit the optional `server/discover` method, then initialize/session negotiation for `2025-11-25`, `2025-06-18`, and `2025-03-26`. It supports JSON and server-sent-event responses, pagination in `tools/list`, `tools/call`, required name/parameter header mirroring (including `x-mcp-header` schemas), negotiated session headers, and best-effort session deletion. Imported/restored MCP definitions are inert until **Connect** is clicked. See the [current MCP Streamable HTTP specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) and the [initialize-era transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).
 
+### Airgapped scraping
+
+The separate **airgapped scraping** checkbox selects direct browser CORS access instead of Firecrawl. The name denotes a self-contained reader: enabled web tools still access the internet. No proxy, credentials or background crawler is involved. Search uses the selected public index: Wikipedia, GitHub repositories, Hugging Face models, Open Library, Crossref, Europe PMC, Wikidata or npm.
+
+The readable-sources catalog includes raw GitHub files, gists, Hugging Face, Wikimedia, package registries and public file CDNs. It is advisory; other public HTTP(S) URLs are attempted too. Source CORS policies, rate limits and authentication still apply. GitHub blob and Hugging Face blob links become raw URLs; Wikipedia articles use its public API. Blank app shells, blocked responses and binary/oversized files return an actionable request for the user's exact file or pasted section. Existing `web_search` / `web_scrape` schemas, approvals and resource indexing stay intact.
+
 ## Endpoint policy and browser boundaries
 
-Model, Firecrawl, and MCP fields accept only HTTP(S) destinations that resolve syntactically to one of these local forms:
+Firecrawl and MCP fields accept only HTTP(S) destinations that resolve syntactically to one of these local forms:
 
 - `localhost`, `*.localhost`, and `*.local`
 - IPv4 loopback, RFC1918 private, or link-local addresses
 - IPv6 loopback, unique-local, or link-local addresses
 - `host.docker.internal` and `gateway.docker.internal`
 
-Public hostnames, URL credentials, non-HTTP protocols, `0.0.0.0`, and `[::]` are rejected before `fetch`. Model URLs are canonicalized to `/v1`; service paths for Firecrawl and MCP are preserved.
+Public hostnames, URL credentials, non-HTTP protocols, `0.0.0.0`, and `[::]` are rejected for local integrations before `fetch`. Service paths for Firecrawl and MCP are preserved. Airgapped scraping has its separate public-source path; the model adapter accepts only `browser:wasm`.
 
-This policy is not a CORS bypass. Each local service must accept the page's `Origin`, respond to preflight requests, and permit the headers it receives. MCP commonly needs `Content-Type`, `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Session-Id`, and any schema-declared `Mcp-Param-*` headers, with `Mcp-Session-Id` exposed to browser JavaScript. Every model, Firecrawl, and MCP fetch explicitly declares its Local Network Access target as `loopback` or `local`. The top-level Connect click immediately fetches `/v1/models`, which is the permission trigger; no separate JavaScript permission-request API exists. Permission diagnostics query the current `loopback-network` or `local-network` permission and fall back to Chromium's older combined `local-network-access` alias. A dev page already served from loopback normally does not cross into a more-private address space, so the absence of a prompt there is expected. NInfer disables browser CORS unless `ninfer-serve` is launched with `--cors`; model discovery distinguishes that reachable-but-unreadable case from an offline endpoint and reports the exact flag.
+Each local service must accept the page's `Origin`, respond to preflight requests and permit its headers. MCP commonly needs `Content-Type`, `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Session-Id` and schema-declared `Mcp-Param-*` headers, with `Mcp-Session-Id` exposed to JavaScript. Firecrawl and MCP use the inherited Local Network Access transport. Browser model loading does not discover or contact a local server.
 
 Chromium 142 and newer can grant this permission and then relax mixed-content blocking for a declared HTTP local destination. Browsers without `Request.targetAddressSpace` support can still classify literal private addresses themselves, but may retain ordinary mixed-content restrictions. If a hosted connection reports `ERR_BLOCKED_BY_CLIENT`, the browser stopped it before the endpoint could answer. Set **Local network access** to **Allow** in the site permissions for the hosted origin, reload, and check any content-blocking extension. A public proxy cannot reach the browser machine's `localhost`; the transport alternatives are a trusted HTTPS listener/reverse proxy on that machine or the locally served harness.
 
@@ -156,26 +178,21 @@ MCP tools can be more privileged than this page. Approval controls whether the h
 - **Import state** validates and restores that format without connecting to anything.
 - A legacy conversation document or OpenAI-style text-message array imports as a new isolated chat.
 - A response interrupted by refresh is recovered as **stopped**, never left permanently **streaming**.
-- Images are sent as base64 data URLs to the configured model endpoint. Converted non-image files are sent as text/Markdown. OCR and conversion stay local unless their resulting text is later included in a model request.
-- No service worker, analytics beacon, cookies, credential store, or remote asset CDN is used.
+- Image bytes stay in browser state. The local text model gets image identifiers for OCR; converted files enter its context as text/Markdown. Explicitly invoked tools can send their arguments to the selected Firecrawl, public source or MCP service.
+- No service worker, analytics beacon, cookies or credential store is used. Model weights are fetched lazily from the same-origin mirror or pinned Hugging Face revisions.
 - Compaction never deletes or overwrites a turn. Normal compaction adds a stateless model-generated summary projection; Soft compaction indexes Firecrawl output or collapses completed context-read request/result pairs. Active groups compose, carry deterministic searchable values, and share a color across their originals and summary card. The native entries, reasoning, resources, and revision history remain in the workspace and complete Markdown export.
 - Vision retries alter only the outbound in-memory image projection. The exact attached data URL remains in IndexedDB and state exports.
 - Rich renderer and a.shel.sh compression modules are bundled and loaded only after their feature is used.
 - Context totals are cached per chat and accrue only the newest streaming deltas; closed indexed-resource sections render on first open. Autosave writes the already-normalized workspace instead of reconstructing the full transcript graph.
 
-## Develop and verify
+## Runtime sources
 
 ```bash
-bun test
-bun run check
-bun run test:browser
+bun install --ignore-scripts
+bun run resources:models
 ```
 
-`bun run check` runs the unit suite, bundles the browser module graph in memory, verifies every required local asset, and initializes the real AnyDoc WASM build for an in-memory RTF conversion.
-
-`bun run test:browser` serves the page at `http://127.0.0.1:4273/` and a deterministic fixture at `http://127.0.0.1:4274/` with OpenAI `/v1`, Firecrawl `/v2`, and MCP `/mcp` surfaces. The ports can be changed with `LLM_FIXTURE_PAGE_PORT` and `LLM_FIXTURE_API_PORT`. Stop it with `Ctrl+C`.
-
-Run `bun run check:updates` (optionally `--json`) for an explicit read-only upstream version check; it never installs or replaces assets, and version pins live in `tests/upstream.json`.
+This refreshes only the bundled browser runtime, not model weights. `resources/models/runtime.lock.json` records runtime versions, source commit and file hashes. Needle uses Cactus's bundled WASM engine under `resources/speech`; Bonsai uses the pinned [PrismML ONNX export](https://huggingface.co/onnx-community/Bonsai-1.7B-ONNX).
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for data flow and invariants.
 

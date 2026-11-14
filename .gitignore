@@ -6,3 +6,5 @@ coverage/
 Thumbs.db
 *.log
 /TODO.md
+/.work/
+/models/

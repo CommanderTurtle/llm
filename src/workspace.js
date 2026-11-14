@@ -3,12 +3,12 @@ import { createBrowserDocument } from "./documents.js";
 import { analyzeResourceSections } from "./context.js";
 import { normalizeOcrSettings } from "./ocr-settings.js";
 import { speechSettings } from "./speech-settings.js";
+import { LOCAL_ENDPOINT, DEFAULT_LOCAL_MODEL, localModel } from "./local-model-catalog.js";
 
 export const LEGACY_WORKSPACE_SCHEMA = "https://llm.shel.sh/schemas/workspace-v1.json";
 export const WORKSPACE_SCHEMA = "https://llm.shel.sh/schemas/workspace-v2.json";
 export const WORKSPACE_VERSION = 2;
 
-const DEFAULT_ENDPOINT = "http://localhost:8000/v1";
 const DEFAULT_FIRECRAWL = "http://localhost:3002";
 
 export const FEATURE_KEYS = Object.freeze([
@@ -93,6 +93,7 @@ export function defaultIntegrations() {
     features: defaultFeatures(),
     localTools: { context: false, images: false, read: false, write: false, todos: false },
     firecrawl: { enabled: false, url: DEFAULT_FIRECRAWL, limit: 5 },
+    rawWeb: { enabled: false, index: "wikipedia", limit: 5 },
     mcpServers: [],
   };
 }
@@ -117,9 +118,14 @@ export function normalizeIntegrations(value = {}) {
       todos: features.todoTool,
     },
     firecrawl: {
-      enabled: value.firecrawl?.enabled === true,
+      enabled: value.firecrawl?.enabled === true && value.rawWeb?.enabled !== true,
       url: typeof value.firecrawl?.url === "string" && value.firecrawl.url.trim() ? value.firecrawl.url.trim() : DEFAULT_FIRECRAWL,
       limit: Math.max(1, Math.min(10, Math.trunc(Number(value.firecrawl?.limit) || defaults.firecrawl.limit))),
+    },
+    rawWeb: {
+      enabled: value.rawWeb?.enabled === true,
+      index: ["wikipedia", "github", "huggingface", "books", "papers", "europepmc", "wikidata", "npm"].includes(value.rawWeb?.index) ? value.rawWeb.index : "wikipedia",
+      limit: Math.max(1, Math.min(10, Math.trunc(Number(value.rawWeb?.limit) || 5))),
     },
     mcpServers: Array.isArray(value.mcpServers) ? value.mcpServers.map(normalizedMcpServer).filter(Boolean) : [],
   };
@@ -246,10 +252,10 @@ export function createSession(additions = {}, options = {}) {
     id,
     title: typeof additions.title === "string" && additions.title.trim() ? additions.title.trim().slice(0, 120) : "New chat",
     titleLocked: additions.titleLocked === true,
-    endpoint: typeof additions.endpoint === "string" && additions.endpoint.trim() ? additions.endpoint.trim() : DEFAULT_ENDPOINT,
-    model: typeof additions.model === "string" ? additions.model : "",
+    endpoint: LOCAL_ENDPOINT,
+    model: localModel(additions.model) ? additions.model : DEFAULT_LOCAL_MODEL,
     systemPrompt: typeof additions.systemPrompt === "string" ? additions.systemPrompt : "",
-    parameters: normalizeParameters(additions.parameters),
+    parameters: normalizeParameters({ ...additions.parameters, contextWindow: Math.max(256, Math.min(32768, Number(additions.parameters?.contextWindow) || 8192)) }),
     messages,
     attachments,
     todos,

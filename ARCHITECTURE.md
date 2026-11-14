@@ -1,6 +1,8 @@
 # Architecture
 
-`llm` is a static ES-module application. Its trusted core is the browser page itself: there is no companion application server, proxy, database process, service worker, or remote asset dependency.
+This is llm's browser-local edition. Its workspace and tool contracts remain compatible; local model loading and direct CORS reading replace only their transport boundaries.
+
+`mllm` is a static ES-module application. Its trusted core is the browser page itself. JS/WASM runtimes are bundled; model weights load on explicit request from a same-origin mirror, browser cache or pinned model host.
 
 ## System shape
 
@@ -14,7 +16,7 @@ local files ──> attachment preparation ──> session attachment store
 IndexedDB <── versioned workspace <── UI ──> feature-gated projection
                     │                          │
           exact originals/revisions            v
-                    │              private OpenAI /v1 endpoint(s)
+                    │              browser-local model worker
                     └─ compaction/resources ────┤
                                                │
                                   assistant function-tool requests
@@ -24,7 +26,7 @@ IndexedDB <── versioned workspace <── UI ──> feature-gated projectio
               context/docs   Tesseract   Firecrawl /v2    MCP HTTP server(s)
 ```
 
-Only the arrows ending at configured endpoints cross the page boundary. AnyDoc, ZIP processing, Markdown rendering, state normalization, and OCR execute in the browser.
+Model downloads, direct CORS reading and configured integrations cross the page boundary. AnyDoc, ZIP processing, Markdown rendering, state normalization, and OCR execute in the browser.
 
 ## Persistent data model
 
@@ -49,6 +51,7 @@ workspace
     ├── derived localTools{}
     ├── ocr
     ├── firecrawl
+    ├── rawWeb
     └── mcpServers[]
 ```
 
@@ -56,7 +59,7 @@ workspace
 
 The persisted feature matrix is wholly opt-in. Its default is eighteen `false` values. Derived local-tool flags are rebuilt from it rather than trusted from imported JSON. Write tools imply read tools because their optimistic-concurrency contract requires a current read receipt. Feature rows support pointer painting and grouped Shift-click without changing their ordinary keyboard checkbox behavior.
 
-The IndexedDB database `llm-shel-harness`, object store `state`, key `workspace` contains one normalized snapshot. `src/storage.js` serializes debounced writes so an older asynchronous transaction cannot overwrite a later one. The `pagehide` handler flushes the latest queued snapshot. A persisted response with state `streaming` is recovered as `stopped`/`interrupted`.
+The IndexedDB database `mllm-shel-harness`, object store `state`, key `workspace` contains one normalized snapshot, isolated from llm on the same origin. `src/storage.js` serializes debounced writes so an older asynchronous transaction cannot overwrite a later one. The `pagehide` handler flushes the latest queued snapshot. A persisted response with state `streaming` is recovered as `stopped`/`interrupted`.
 
 The downloaded workspace document and IndexedDB snapshot use the same schema. A single `conversation-v2`, legacy `conversation-v1`, or plain OpenAI-style text-message array imports as a newly isolated session rather than replacing the workspace.
 
@@ -72,23 +75,23 @@ The downloaded workspace document and IndexedDB snapshot use the same schema. A 
 - Empty transport-error placeholders are not projected into a later request.
 - An assistant tool-call message is immediately followed by the corresponding visible tool results before continuation.
 
-Images linked to a user message produce an OpenAI multipart content array containing a text descriptor and one `image_url` data URL per image. Non-image attachments are appended to text as named, MIME-typed delimiters. This keeps document projection broadly compatible with text-only OpenAI-compatible servers while preserving direct vision input for multimodal servers.
+Images linked to a user message retain llm's multipart representation in the workspace. The local adapter removes pixel payloads from the model projection while preserving attachment ids for OCR and explicitly stating that pixel understanding is unavailable. Non-image attachments become named, MIME-typed text delimiters.
 
 ## Model transport
 
-`src/local-endpoint.js` validates a destination before any request. `src/openai.js` then performs:
+`src/local-model.js` accepts only `browser:wasm` and adapts worker events to llm's completion accumulator. The application no longer imports the inherited OpenAI transport. No model discovery or chat HTTP request occurs.
 
-1. `GET /v1/models` for discovery.
-2. `POST /v1/chat/completions` for generation.
-3. SSE parsing when the server streams, or ordinary JSON parsing when it does not.
+`local-model-catalog.js` pins approved selections and every weight/config URL, byte count and SHA-256. `local-model-assets.js` checks the dedicated model cache, optional same-origin mirror, then the pinned host. Optional library probes cannot fetch arbitrary files or silently change precision. Runtimes are same-origin bundled assets.
 
-The SSE parser holds incomplete UTF-8/text-event fragments across chunks, accepts multi-line `data:` records, and recognizes `[DONE]`. The completion accumulator independently joins content, reasoning fields, and fragmented tool-call arguments by tool index.
+`local-model-worker.js` hosts Cactus Needle and/or Transformers.js Bonsai. Cactus's structured calls and Bonsai's streamed tool JSON are validated against enabled JSON schemas before returning them to the approval loop. The paired mode asks Needle first; absent a call, Bonsai renders the ordinary reply. Needle's conversation key includes session, system and exact tool definitions; edited histories, switched sessions or Bonsai prose rebuild its context. Bonsai uses a fresh per-call KV cache and the publisher's unchanged q1 graph with WASM execution. Failed native evaluation releases the worker.
+
+The worker queue serializes requests, sharing one set of model weights with same-origin ephemeral editors. Each request carries a full isolated message projection and session id. Closing an editor or deleting a chat clears its retained Needle conversation; failed turns reset native history too. A queued cancellation removes only that item. Active cancellation, Unload or page close terminates the worker and rejects all its pending requests, releasing synchronous Cactus evaluation as well as ONNX memory. Completed downloads remain cached for a subsequent explicit Load.
 
 By default, the request contract is unchanged: one foreground AbortController blocks session switching, creation, deletion, and import until it finishes or is stopped. With Parallel chats enabled, a request map gives each generating session its own AbortController and updates that session object directly even while another chat is visible. A generating session cannot be deleted, and Parallel chats cannot be disabled while a background request exists. Import remains blocked until every request stops.
 
 There is no generation timeout. Interrupted-response recovery only inspects terminal evidence already supplied by the endpoint: `[DONE]`, a finish reason, empty output, and `finish_reason: length`. When enabled, suspicious completion is stored as `interrupted`, partial text is retained, and **Continue** adds a transient continuation instruction without adding that instruction to persistent history. Assistant reasoning is replayed only where it is needed for an opted-in tool-call continuation. With recovery disabled, completion classification matches the baseline behavior.
 
-`max_tokens` remains 8192 by default. Server-decided output allowance represents Auto as `null` and omits the field from the JSON request; disabling the feature restores 8192.
+`max_tokens` remains 8192 by default. Model-default output allowance represents Auto as `null`; the local adapter uses 1024. Bonsai caps output to remaining context and rejects an oversized prompt explicitly. Context defaults to 8192 and is configurable from 256 to the export's 32768-token ceiling. Token counts include tool schemas. Seed and sampling apply to Bonsai; native reasoning controls are shown disabled rather than ignored silently.
 
 Autocontinue independently enables interruption detection and reuses the manual Continue branch and AbortController. The transient instruction never enters stored history. It allows at most three automatic continuations, stops repeated empty/identical chunks, and never automatically continues refusals, pending tool calls, user cancellation, or transport errors. It appends to the interrupted assistant entry where the manual path permits it.
 
@@ -104,13 +107,15 @@ For each assistant pass, `src/tools.js` constructs the currently enabled OpenAI 
 
 1. Enforce the configured round bound.
 2. Ask for approval unless automatic mode was explicitly selected.
-3. Dispatch each call to OCR, Firecrawl, or its namespaced MCP connection.
+3. Dispatch each call to browser workspace tools, OCR, selected web reader, or its namespaced MCP connection.
 4. Append the request and each result/error to the visible transcript.
 5. Project that transcript into a new model completion.
 
 Denied and failed calls still receive a matching tool-result message containing the error. This preserves the OpenAI tool-message ordering contract and lets the model respond to the failure. Reaching the bound creates matching unexecuted-call errors and stops instead of silently dropping requested calls.
 
 Tool calls execute serially. This produces deterministic transcript order and avoids racing user approval dialogs or multiple side-effecting MCP operations.
+
+`src/raw-web.js` retains Firecrawl's `web_search`/`web_scrape` argument and text-result contract. Its catalog is advisory rather than an allowlist. Direct requests use CORS, omit credentials/referrers, enforce a 30-second timeout and bound decoded text to 8 MB. HTML is parsed in an inert template. Failed, blank or binary responses ask for the exact user-supplied file/section instead of becoming fabricated evidence. Search names its limited index explicitly. Firecrawl and this reader are mutually exclusive, with all choices persisted in workspace state.
 
 ### Browser-local context and documents
 
