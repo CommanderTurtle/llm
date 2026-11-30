@@ -1,4 +1,14 @@
-import { MODEL_FILES, MODEL_CACHE } from "./local-model-catalog.js";
+import { BONSAI, MODEL_FILES, MODEL_CACHE } from "./local-model-catalog.js";
+
+export function configureBonsaiSources(env, progress) {
+  // Transformers.js probes tokenizer metadata without forwarding from_pretrained's revision.
+  // Point both the probe and the actual reads at the same immutable manifest.
+  env.remotePathTemplate = `{model}/resolve/${BONSAI.revision}/`;
+  env.allowLocalModels = false;
+  env.useBrowserCache = false;
+  env.useWasmCache = false;
+  env.fetch = modelFetch(progress);
+}
 
 export async function modelBytes(file, progress) {
   const entry = MODEL_FILES[file];

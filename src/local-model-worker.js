@@ -24,10 +24,7 @@ async function load(id, selection) {
     cactus._cactus_set_threads(1);
   }
   if (selection !== "needle3") {
-    runtime.env.allowLocalModels = false;
-    runtime.env.useBrowserCache = false;
-    runtime.env.useWasmCache = false;
-    runtime.env.fetch = assets.modelFetch(progress);
+    assets.configureBonsaiSources(runtime.env, progress);
     runtime.env.backends.onnx.wasm.wasmPaths = new URL("../resources/models/", self.location.href).href;
     runtime.env.backends.onnx.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, Math.min(4, navigator.hardwareConcurrency || 1)) : 1;
     runtime.env.backends.onnx.wasm.proxy = false;
